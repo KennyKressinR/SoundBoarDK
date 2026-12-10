@@ -380,7 +380,7 @@ jobs:
                       policy = call(pb, "build");
                       am = (AudioManager) sysCtx.getSystemService(Context.AUDIO_SERVICE);
                       Object rc = call(am, "registerAudioPolicy", policy);
-                      rep.append("   registerAudioPolicy=").append(rc).append('\\n');
+                      rep.append("   registerAudioPolicy=").append(rc).append('\n');
                       if (!(rc instanceof Integer) || ((Integer) rc).intValue() != 0) {
                           throw new IllegalStateException("registerAudioPolicy devolvio " + rc);
                       }
@@ -397,7 +397,7 @@ jobs:
                           try { Thread.sleep(50); } catch (InterruptedException ignored) {}
                       } while (System.currentTimeMillis() < policyDeadline);
                       rep.append("   policy.getStatus=").append(policyStatus)
-                              .append(" (2=REGISTERED) registrationId=").append(regId).append('\\n');
+                              .append(" (2=REGISTERED) registrationId=").append(regId).append('\n');
                       int modifyRouting = appCtx.checkCallingOrSelfPermission(
                               "android.permission.MODIFY_AUDIO_ROUTING");
                       int callIntercept = appCtx.checkCallingOrSelfPermission(
@@ -405,9 +405,9 @@ jobs:
                       rep.append("   permiso MODIFY_AUDIO_ROUTING=")
                               .append(modifyRouting == 0 ? "GRANTED" : "DENIED")
                               .append(" CALL_AUDIO_INTERCEPTION=")
-                              .append(callIntercept == 0 ? "GRANTED" : "DENIED").append('\\n');
+                              .append(callIntercept == 0 ? "GRANTED" : "DENIED").append('\n');
 
-                      rep.append("5) pista de inyeccion\\n");
+                      rep.append("5) pista de inyeccion\n");
                       track = (AudioTrack) call(policy, "createAudioTrackSource", mix);
                       if (track == null) {
                           throw new IllegalStateException(
@@ -416,7 +416,7 @@ jobs:
                                   + ", MODIFY_AUDIO_ROUTING=" + (modifyRouting == 0 ? "GRANTED" : "DENIED")
                                   + ". Revisar callback Looper/permisos; no se inicia el motor.");
                       }
-                      rep.append("   estado pista=").append(track.getState()).append('\\n');
+                      rep.append("   estado pista=").append(track.getState()).append('\n');
                       if (track.getState() != AudioTrack.STATE_INITIALIZED) {
                           throw new IllegalStateException("AudioTrack sin inicializar");
                       }
