@@ -264,6 +264,8 @@ jobs:
               private Object policy;
               private Object mix;
               private AudioManager am;
+              // AudioPolicy necesita un Looper vivo para recibir el callback de registro.
+              private HandlerThread policyThread;
               private AudioTrack track;
               private AudioRecord rec;
               private Thread loopThread;
@@ -369,17 +371,52 @@ jobs:
                       Class<?> pbCls = Class.forName("android.media.audiopolicy.AudioPolicy$Builder");
                       Object pb = pbCls.getDeclaredConstructor(Context.class).newInstance(appCtx);
                       call(pb, "addMix", mix);
+                      // En procesos Shizuku/shell puede no existir Looper principal.
+                      // Sin un Looper explícito, AudioPolicy no procesa el callback
+                      // setRegistration() y createAudioTrackSource() devuelve null.
+                      policyThread = new HandlerThread("pm-policy-events");
+                      policyThread.start();
+                      call(pb, "setLooper", policyThread.getLooper());
                       policy = call(pb, "build");
                       am = (AudioManager) sysCtx.getSystemService(Context.AUDIO_SERVICE);
                       Object rc = call(am, "registerAudioPolicy", policy);
-                      rep.append("   registerAudioPolicy=").append(rc).append('\n');
+                      rep.append("   registerAudioPolicy=").append(rc).append('\\n');
                       if (!(rc instanceof Integer) || ((Integer) rc).intValue() != 0) {
                           throw new IllegalStateException("registerAudioPolicy devolvio " + rc);
                       }
 
-                      rep.append("5) pista de inyeccion\n");
+                      // Esperar al callback de AudioPolicy: retorno 0 no basta para
+                      // asegurar que el objeto Java ya recibió registrationId.
+                      long policyDeadline = System.currentTimeMillis() + 2000;
+                      Object regId = null;
+                      Object policyStatus = null;
+                      do {
+                          policyStatus = call(policy, "getStatus");
+                          regId = call(policy, "getRegistration");
+                          if (regId != null) break;
+                          try { Thread.sleep(50); } catch (InterruptedException ignored) {}
+                      } while (System.currentTimeMillis() < policyDeadline);
+                      rep.append("   policy.getStatus=").append(policyStatus)
+                              .append(" (2=REGISTERED) registrationId=").append(regId).append('\\n');
+                      int modifyRouting = appCtx.checkCallingOrSelfPermission(
+                              "android.permission.MODIFY_AUDIO_ROUTING");
+                      int callIntercept = appCtx.checkCallingOrSelfPermission(
+                              "android.permission.CALL_AUDIO_INTERCEPTION");
+                      rep.append("   permiso MODIFY_AUDIO_ROUTING=")
+                              .append(modifyRouting == 0 ? "GRANTED" : "DENIED")
+                              .append(" CALL_AUDIO_INTERCEPTION=")
+                              .append(callIntercept == 0 ? "GRANTED" : "DENIED").append('\\n');
+
+                      rep.append("5) pista de inyeccion\\n");
                       track = (AudioTrack) call(policy, "createAudioTrackSource", mix);
-                      rep.append("   estado pista=").append(track.getState()).append('\n');
+                      if (track == null) {
+                          throw new IllegalStateException(
+                                  "createAudioTrackSource devolvio null. status=" + policyStatus
+                                  + ", registrationId=" + regId
+                                  + ", MODIFY_AUDIO_ROUTING=" + (modifyRouting == 0 ? "GRANTED" : "DENIED")
+                                  + ". Revisar callback Looper/permisos; no se inicia el motor.");
+                      }
+                      rep.append("   estado pista=").append(track.getState()).append('\\n');
                       if (track.getState() != AudioTrack.STATE_INITIALIZED) {
                           throw new IllegalStateException("AudioTrack sin inicializar");
                       }
@@ -606,6 +643,10 @@ jobs:
                   }
                   policy = null;
                   mix = null;
+                  if (policyThread != null) {
+                      try { policyThread.quitSafely(); } catch (Throwable ignored) {}
+                      policyThread = null;
+                  }
               }
 
               // ---------------------------------------------------------------- entorno shell
