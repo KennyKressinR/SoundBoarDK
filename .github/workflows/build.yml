@@ -1,0 +1,1416 @@
+name: PanelMic APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Android SDK 35
+        run: |
+          SDKM="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null 2>&1 || true
+          "$SDKM" "platforms;android-35" "build-tools;35.0.0" > /dev/null || echo "aviso: sdkmanager no pudo instalar; Gradle lo intentará"
+
+      - name: Generar proyecto Android (heredocs)
+        run: |
+          mkdir -p app app/src/main app/src/main/aidl/com/panelmic/app app/src/main/java/com/panelmic/app
+          cat > settings.gradle << 'PMEOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "PanelMic"
+          include ':app'
+          PMEOF
+          cat > build.gradle << 'PMEOF'
+          plugins {
+              id 'com.android.application' version '8.7.3' apply false
+          }
+          PMEOF
+          cat > gradle.properties << 'PMEOF'
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          PMEOF
+          cat > app/build.gradle << 'PMEOF'
+          plugins {
+              id 'com.android.application'
+          }
+
+          def vc = (project.findProperty('vCode') ?: '1').toString()
+
+          android {
+              namespace 'com.panelmic.app'
+              compileSdk 35
+              buildToolsVersion '35.0.0'
+
+              defaultConfig {
+                  applicationId 'com.panelmic.app'
+                  minSdk 33
+                  targetSdk 35
+                  versionCode vc.toInteger()
+                  versionName 'p' + vc
+              }
+
+              signingConfigs {
+                  release {
+                      storeFile file(System.getenv('KS_FILE') ?: 'ks.p12')
+                      storePassword System.getenv('KS_PASS') ?: 'android'
+                      keyAlias System.getenv('KS_ALIAS') ?: 'panelmic'
+                      keyPassword System.getenv('KS_PASS') ?: 'android'
+                      storeType 'pkcs12'
+                  }
+              }
+
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                      signingConfig signingConfigs.release
+                  }
+              }
+
+              buildFeatures {
+                  aidl true
+                  buildConfig true
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+                  encoding 'UTF-8'
+              }
+
+              lint {
+                  abortOnError false
+                  checkReleaseBuilds false
+              }
+          }
+
+          dependencies {
+              implementation 'dev.rikka.shizuku:api:13.1.5'
+              implementation 'dev.rikka.shizuku:provider:13.1.5'
+          }
+          PMEOF
+          cat > app/src/main/AndroidManifest.xml << 'PMEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
+              <queries>
+                  <package android:name="moe.shizuku.privileged.api" />
+              </queries>
+
+              <application
+                  android:allowBackup="false"
+                  android:label="PanelMic"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+
+                  <provider
+                      android:name="rikka.shizuku.ShizukuProvider"
+                      android:authorities="${applicationId}.shizuku"
+                      android:enabled="true"
+                      android:exported="true"
+                      android:multiprocess="false"
+                      android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          PMEOF
+          cat > app/src/main/aidl/com/panelmic/app/IPriv.aidl << 'PMEOF'
+          package com.panelmic.app;
+
+          interface IPriv {
+              void destroy() = 16777114;
+              void exit() = 1;
+              String start(boolean mixMic) = 2;
+              String stop() = 3;
+              void play(int soundId) = 4;
+              String loop(int soundId, int periodMs) = 5;
+              String status() = 6;
+              void gains(float mic, float sound) = 7;
+          }
+          PMEOF
+          cat > app/src/main/java/com/panelmic/app/PrivService.java << 'PMEOF'
+          package com.panelmic.app;
+
+          /** Servicio de usuario de Shizuku: corre como shell (uid 2000). */
+          public class PrivService extends IPriv.Stub {
+              private final Engine engine = new Engine();
+
+              public PrivService() {
+              }
+
+              @Override
+              public void destroy() {
+                  try {
+                      engine.stop();
+                  } catch (Throwable ignored) {
+                  }
+                  System.exit(0);
+              }
+
+              @Override
+              public void exit() {
+                  destroy();
+              }
+
+              @Override
+              public String start(boolean mixMic) {
+                  return engine.start(mixMic);
+              }
+
+              @Override
+              public String stop() {
+                  return engine.stop();
+              }
+
+              @Override
+              public void play(int soundId) {
+                  engine.play(soundId);
+              }
+
+              @Override
+              public String loop(int soundId, int periodMs) {
+                  return engine.loop(soundId, periodMs);
+              }
+
+              @Override
+              public String status() {
+                  return engine.status();
+              }
+
+              @Override
+              public void gains(float mic, float sound) {
+                  engine.setGains(mic, sound);
+              }
+          }
+          PMEOF
+          cat > app/src/main/java/com/panelmic/app/Engine.java << 'PMEOF'
+          package com.panelmic.app;
+
+          import android.app.Application;
+          import android.content.AttributionSource;
+          import android.content.Context;
+          import android.content.ContextWrapper;
+          import android.content.pm.ApplicationInfo;
+          import android.media.AudioFormat;
+          import android.media.AudioManager;
+          import android.media.AudioRecord;
+          import android.media.AudioTrack;
+          import android.media.AudioAttributes;
+          import android.os.Handler;
+          import android.os.HandlerThread;
+          import android.os.Process;
+
+          import java.lang.reflect.Constructor;
+          import java.lang.reflect.Field;
+          import java.lang.reflect.InvocationTargetException;
+          import java.lang.reflect.Method;
+          import java.util.Arrays;
+          import java.util.Random;
+          import java.util.concurrent.Callable;
+          import java.util.concurrent.CountDownLatch;
+          import java.util.concurrent.TimeUnit;
+
+          /** Motor privilegiado: vive en el proceso shell que arranca Shizuku. */
+          public class Engine {
+              static final int RATE = 44100;
+              static final String PKG = "com.android.shell";
+              // Fuentes de captura redirigidas: DEFAULT, MIC, CAMCORDER, VOICE_COMMUNICATION, UNPROCESSED, VOICE_PERFORMANCE
+              static final int[] PRESETS = {0, 1, 5, 7, 9, 10};
+              // VOICE_RECOGNITION: NO se redirige; la usamos para leer el micro real
+              static final int MIC_SRC = 6;
+
+              private final Object lock = new Object();
+              private Context sysCtx;
+              private Context appCtx;
+              private Object policy;
+              private Object mix;
+              private AudioManager am;
+              private AudioTrack track;
+              private AudioRecord rec;
+              private Thread loopThread;
+              private volatile boolean running;
+              private volatile boolean micOn;
+              private volatile float micGain = 1f;
+              private volatile float soundGain = 0.8f;
+              private short[] clip;
+              private int clipPos;
+              private volatile int loopId;
+              private volatile int loopMs;
+              private volatile double micRms;
+              private volatile double outRms;
+              private volatile long blocks;
+              private volatile int micErr;
+              private volatile String lastErr = "";
+              private final short[][] sounds = new short[][]{null, bip(), siren(), claps()};
+
+              /** Contexto falso con el paquete del shell (Android 16+ valida el nombre de paquete). */
+              static class FakeCtx extends ContextWrapper {
+                  FakeCtx(Context base) {
+                      super(base);
+                  }
+
+                  @Override
+                  public String getPackageName() {
+                      return PKG;
+                  }
+
+                  public String getOpPackageName() {
+                      return PKG;
+                  }
+
+                  @Override
+                  public AttributionSource getAttributionSource() {
+                      try {
+                          Class<?> b = Class.forName("android.content.AttributionSource$Builder");
+                          Object bld = b.getConstructor(int.class).newInstance(Process.myUid());
+                          b.getMethod("setPackageName", String.class).invoke(bld, PKG);
+                          return (AttributionSource) b.getMethod("build").invoke(bld);
+                      } catch (Exception e) {
+                          throw new RuntimeException(e);
+                      }
+                  }
+
+                  @Override
+                  public Context getApplicationContext() {
+                      return this;
+                  }
+
+                  @Override
+                  public Context createPackageContext(String packageName, int flags) {
+                      return this;
+                  }
+              }
+
+              // ---------------------------------------------------------------- API pública
+
+              public synchronized String start(boolean mixMic) {
+                  StringBuilder rep = new StringBuilder();
+                  if (running) {
+                      return "ya estaba activo\n" + status();
+                  }
+                  rep.append("proceso uid=").append(Process.myUid()).append(" pid=").append(Process.myPid()).append('\n');
+                  try {
+                      rep.append("1) entorno (ActivityThread / paquete shell)\n");
+                      fixEnv(rep);
+
+                      rep.append("2) regla de inyeccion\n");
+                      Class<?> rbCls = Class.forName("android.media.audiopolicy.AudioMixingRule$Builder");
+                      Object rb = rbCls.getDeclaredConstructor().newInstance();
+                      try {
+                          call(rb, "setTargetMixRole", 1);
+                          rep.append("   rol INJECTOR ok\n");
+                      } catch (Throwable t) {
+                          rep.append("   aviso setTargetMixRole: ").append(brief(t)).append('\n');
+                      }
+                      int added = 0;
+                      for (int p : PRESETS) {
+                          try {
+                              call(rb, "addMixRule", 2, preset(p));
+                              added++;
+                          } catch (Throwable t) {
+                              rep.append("   aviso preset ").append(p).append(": ").append(brief(t)).append('\n');
+                          }
+                      }
+                      rep.append("   fuentes redirigidas: ").append(added).append('\n');
+                      Object rule = call(rb, "build");
+
+                      rep.append("3) mezcla loopback ").append(RATE).append(" Hz estereo 16 bit\n");
+                      Class<?> mbCls = Class.forName("android.media.audiopolicy.AudioMix$Builder");
+                      Object mb = mbCls.getDeclaredConstructor(rule.getClass()).newInstance(rule);
+                      AudioFormat fmt = new AudioFormat.Builder()
+                              .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                              .setSampleRate(RATE)
+                              .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
+                              .build();
+                      call(mb, "setFormat", fmt);
+                      call(mb, "setRouteFlags", 2);
+                      mix = call(mb, "build");
+
+                      rep.append("4) registrar AudioPolicy\n");
+                      Class<?> pbCls = Class.forName("android.media.audiopolicy.AudioPolicy$Builder");
+                      Object pb = pbCls.getDeclaredConstructor(Context.class).newInstance(appCtx);
+                      call(pb, "addMix", mix);
+                      policy = call(pb, "build");
+                      am = (AudioManager) sysCtx.getSystemService(Context.AUDIO_SERVICE);
+                      Object rc = call(am, "registerAudioPolicy", policy);
+                      rep.append("   registerAudioPolicy=").append(rc).append('\n');
+                      if (!(rc instanceof Integer) || ((Integer) rc).intValue() != 0) {
+                          throw new IllegalStateException("registerAudioPolicy devolvio " + rc);
+                      }
+
+                      rep.append("5) pista de inyeccion\n");
+                      track = (AudioTrack) call(policy, "createAudioTrackSource", mix);
+                      rep.append("   estado pista=").append(track.getState()).append('\n');
+                      if (track.getState() != AudioTrack.STATE_INITIALIZED) {
+                          throw new IllegalStateException("AudioTrack sin inicializar");
+                      }
+                      track.play();
+
+                      micOn = false;
+                      if (mixMic) {
+                          rep.append("6) micro real (VOICE_RECOGNITION)\n");
+                          try {
+                              int min = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+                              AudioRecord.Builder b = new AudioRecord.Builder();
+                              try {
+                                  call(b, "setContext", appCtx);
+                              } catch (Throwable t) {
+                                  rep.append("   aviso setContext: ").append(brief(t)).append('\n');
+                              }
+                              b.setAudioSource(MIC_SRC);
+                              b.setAudioFormat(new AudioFormat.Builder()
+                                      .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                      .setSampleRate(RATE)
+                                      .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                                      .build());
+                              b.setBufferSizeInBytes(Math.max(min * 2, 8192));
+                              rec = b.build();
+                              rec.startRecording();
+                              micOn = rec.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING;
+                              rep.append("   grabando=").append(micOn).append('\n');
+                          } catch (Throwable t) {
+                              rep.append("   FALLO micro real: ").append(brief(t)).append(" (sigo solo con sonidos)\n");
+                              try {
+                                  if (rec != null) rec.release();
+                              } catch (Throwable ignored) {
+                              }
+                              rec = null;
+                              micOn = false;
+                          }
+                      } else {
+                          rep.append("6) sin micro real (solo sonido)\n");
+                      }
+
+                      blocks = 0;
+                      micErr = 0;
+                      lastErr = "";
+                      synchronized (lock) {
+                          clip = null;
+                          clipPos = 0;
+                      }
+                      running = true;
+                      loopThread = new Thread(new Runnable() {
+                          public void run() {
+                              runLoop();
+                          }
+                      }, "pm-loop");
+                      loopThread.start();
+                      rep.append("OK motor activo. Abre ahora la llamada o el chat de voz.\n");
+                  } catch (Throwable t) {
+                      rep.append("FALLO ").append(trace(t)).append('\n');
+                      release(rep);
+                  }
+                  return rep.toString();
+              }
+
+              public synchronized String stop() {
+                  StringBuilder rep = new StringBuilder();
+                  running = false;
+                  Thread t = loopThread;
+                  loopThread = null;
+                  if (t != null) {
+                      try {
+                          t.join(2000);
+                      } catch (InterruptedException ignored) {
+                      }
+                  }
+                  release(rep);
+                  rep.append("motor detenido");
+                  return rep.toString();
+              }
+
+              public void play(int id) {
+                  if (id < 1 || id >= sounds.length) return;
+                  synchronized (lock) {
+                      clip = sounds[id];
+                      clipPos = 0;
+                  }
+              }
+
+              public String loop(int id, int ms) {
+                  loopId = id;
+                  loopMs = ms;
+                  return (id > 0 && ms > 0) ? "bucle: sonido " + id + " cada " + ms + " ms" : "bucle apagado";
+              }
+
+              public void setGains(float mic, float sound) {
+                  micGain = mic;
+                  soundGain = sound;
+              }
+
+              public String status() {
+                  AudioTrack t = track;
+                  return "motor=" + (running ? "ON" : "off")
+                          + " micReal=" + (micOn ? "ON" : "off")
+                          + " micRms=" + (int) micRms
+                          + " salidaRms=" + (int) outRms
+                          + " bloques=" + blocks
+                          + " micErr=" + micErr
+                          + (t != null ? " pista=" + t.getPlayState() : "")
+                          + (lastErr.length() > 0 ? "\nerr: " + lastErr : "");
+              }
+
+              // ---------------------------------------------------------------- bucle de audio
+
+              private void runLoop() {
+                  final int n0 = 882; // 20 ms a 44100 Hz
+                  short[] mic = new short[n0];
+                  short[] out = new short[n0 * 2];
+                  long lastTrig = System.nanoTime();
+                  try {
+                      while (running) {
+                          int got = n0;
+                          AudioRecord r = rec;
+                          if (r != null && micOn) {
+                              int n = r.read(mic, 0, n0);
+                              if (n > 0) {
+                                  got = n;
+                              } else {
+                                  micErr++;
+                                  Arrays.fill(mic, (short) 0);
+                                  if (micErr > 300) {
+                                      micOn = false;
+                                      lastErr = "micro real desactivado (lecturas fallidas: " + n + ")";
+                                  }
+                                  try {
+                                      Thread.sleep(8);
+                                  } catch (InterruptedException ignored) {
+                                  }
+                              }
+                          } else {
+                              Arrays.fill(mic, (short) 0);
+                          }
+
+                          int id = loopId;
+                          int ms = loopMs;
+                          long now = System.nanoTime();
+                          if (id > 0 && ms > 0 && (now - lastTrig) / 1000000L >= ms) {
+                              lastTrig = now;
+                              play(id);
+                          }
+
+                          short[] c;
+                          int sp;
+                          synchronized (lock) {
+                              c = clip;
+                              sp = clipPos;
+                          }
+                          final int sp0 = sp;
+                          float mg = micGain;
+                          float sg = soundGain;
+                          double sm = 0;
+                          double so = 0;
+                          for (int i = 0; i < got; i++) {
+                              int v = (int) (mic[i] * mg);
+                              if (c != null && sp < c.length) {
+                                  v += (int) (c[sp] * sg);
+                                  sp++;
+                              }
+                              if (v > 32767) v = 32767;
+                              else if (v < -32768) v = -32768;
+                              out[2 * i] = (short) v;
+                              out[2 * i + 1] = (short) v;
+                              sm += (double) mic[i] * mic[i];
+                              so += (double) v * v;
+                          }
+                          synchronized (lock) {
+                              if (clip == c && clipPos == sp0) clipPos = sp;
+                          }
+
+                          AudioTrack t = track;
+                          if (t == null) break;
+                          int w = t.write(out, 0, got * 2);
+                          if (w < 0) {
+                              lastErr = "track.write=" + w;
+                              try {
+                                  Thread.sleep(10);
+                              } catch (InterruptedException ignored) {
+                              }
+                          }
+                          micRms = Math.sqrt(sm / got);
+                          outRms = Math.sqrt(so / got);
+                          blocks++;
+                      }
+                  } catch (Throwable t) {
+                      lastErr = brief(t);
+                      running = false;
+                  }
+              }
+
+              private void release(StringBuilder rep) {
+                  micOn = false;
+                  try {
+                      if (rec != null) rec.stop();
+                  } catch (Throwable ignored) {
+                  }
+                  try {
+                      if (rec != null) rec.release();
+                  } catch (Throwable ignored) {
+                  }
+                  rec = null;
+                  try {
+                      if (track != null) track.stop();
+                  } catch (Throwable ignored) {
+                  }
+                  try {
+                      if (track != null) track.release();
+                  } catch (Throwable ignored) {
+                  }
+                  track = null;
+                  if (policy != null && am != null) {
+                      try {
+                          call(am, "unregisterAudioPolicy", policy);
+                          rep.append("   AudioPolicy desregistrada\n");
+                      } catch (Throwable t) {
+                          rep.append("   aviso unregister: ").append(brief(t)).append('\n');
+                      }
+                  }
+                  policy = null;
+                  mix = null;
+              }
+
+              // ---------------------------------------------------------------- entorno shell
+
+              private void fixEnv(final StringBuilder rep) throws Exception {
+                  if (appCtx != null) return;
+                  onLooper(new Callable<Object>() {
+                      public Object call() throws Exception {
+                          Class<?> at = Class.forName("android.app.ActivityThread");
+                          Object thread = at.getDeclaredMethod("currentActivityThread").invoke(null);
+                          if (thread == null) {
+                              thread = at.getDeclaredMethod("systemMain").invoke(null);
+                              rep.append("   ActivityThread.systemMain() creado\n");
+                          } else {
+                              rep.append("   ActivityThread existente\n");
+                          }
+                          sysCtx = (Context) at.getDeclaredMethod("getSystemContext").invoke(thread);
+
+                          Application app = new Application();
+                          Field base = ContextWrapper.class.getDeclaredField("mBase");
+                          base.setAccessible(true);
+                          base.set(app, new FakeCtx(sysCtx));
+                          Field init = at.getDeclaredField("mInitialApplication");
+                          init.setAccessible(true);
+                          init.set(thread, app);
+                          rep.append("   mInitialApplication -> ").append(PKG).append('\n');
+
+                          try {
+                              Field bound = at.getDeclaredField("mBoundApplication");
+                              bound.setAccessible(true);
+                              if (bound.get(thread) == null) {
+                                  Class<?> abd = Class.forName("android.app.ActivityThread$AppBindData");
+                                  Constructor<?> ctor = abd.getDeclaredConstructor();
+                                  ctor.setAccessible(true);
+                                  Object data = ctor.newInstance();
+                                  ApplicationInfo ai = new ApplicationInfo();
+                                  ai.packageName = PKG;
+                                  Field f = abd.getDeclaredField("appInfo");
+                                  f.setAccessible(true);
+                                  f.set(data, ai);
+                                  bound.set(thread, data);
+                                  rep.append("   mBoundApplication -> ").append(PKG).append('\n');
+                              }
+                          } catch (Throwable t) {
+                              rep.append("   aviso mBoundApplication: ").append(brief(t)).append('\n');
+                          }
+                          appCtx = app;
+                          return null;
+                      }
+                  });
+              }
+
+              private static <T> T onLooper(final Callable<T> c) throws Exception {
+                  final Object[] res = new Object[1];
+                  final Throwable[] err = new Throwable[1];
+                  final CountDownLatch latch = new CountDownLatch(1);
+                  HandlerThread ht = new HandlerThread("pm-env");
+                  ht.start();
+                  new Handler(ht.getLooper()).post(new Runnable() {
+                      public void run() {
+                          try {
+                              res[0] = c.call();
+                          } catch (Throwable t) {
+                              err[0] = t;
+                          }
+                          latch.countDown();
+                      }
+                  });
+                  if (!latch.await(20, TimeUnit.SECONDS)) {
+                      throw new IllegalStateException("tiempo agotado preparando el entorno");
+                  }
+                  if (err[0] != null) {
+                      Throwable t = err[0];
+                      while (t instanceof InvocationTargetException && t.getCause() != null) t = t.getCause();
+                      throw (t instanceof Exception) ? (Exception) t : new RuntimeException(t);
+                  }
+                  @SuppressWarnings("unchecked")
+                  T r = (T) res[0];
+                  return r;
+              }
+
+              // ---------------------------------------------------------------- reflexion
+
+              private static AudioAttributes preset(int source) throws Exception {
+                  AudioAttributes.Builder b = new AudioAttributes.Builder();
+                  call(b, "setCapturePreset", source);
+                  return b.build();
+              }
+
+              private static Method find(Class<?> c, String name, int argc) throws NoSuchMethodException {
+                  for (Method m : c.getMethods()) {
+                      if (m.getName().equals(name) && m.getParameterTypes().length == argc) return m;
+                  }
+                  for (Class<?> k = c; k != null; k = k.getSuperclass()) {
+                      for (Method m : k.getDeclaredMethods()) {
+                          if (m.getName().equals(name) && m.getParameterTypes().length == argc) {
+                              m.setAccessible(true);
+                              return m;
+                          }
+                      }
+                  }
+                  throw new NoSuchMethodException(c.getName() + "." + name + "/" + argc);
+              }
+
+              private static Object call(Object o, String name, Object... args) throws Exception {
+                  try {
+                      return find(o.getClass(), name, args.length).invoke(o, args);
+                  } catch (InvocationTargetException e) {
+                      Throwable t = e.getCause() != null ? e.getCause() : e;
+                      throw (t instanceof Exception) ? (Exception) t : new RuntimeException(t);
+                  }
+              }
+
+              private static String brief(Throwable t) {
+                  while (t instanceof InvocationTargetException && t.getCause() != null) t = t.getCause();
+                  return t.toString();
+              }
+
+              private static String trace(Throwable t) {
+                  StringBuilder sb = new StringBuilder();
+                  int depth = 0;
+                  for (Throwable c = t; c != null && depth < 4; c = c.getCause(), depth++) {
+                      if (depth > 0) sb.append("\n  causa: ");
+                      sb.append(c.toString());
+                      StackTraceElement[] st = c.getStackTrace();
+                      for (int i = 0; i < Math.min(st.length, 4); i++) {
+                          sb.append("\n     en ").append(st[i]);
+                      }
+                  }
+                  return sb.toString();
+              }
+
+              // ---------------------------------------------------------------- sonidos de prueba
+
+              private static double fade(int i, int n) {
+                  double f = Math.min(i, n - 1 - i) / (RATE * 0.01);
+                  return f > 1 ? 1 : (f < 0 ? 0 : f);
+              }
+
+              private static short[] bip() {
+                  int n = (int) (RATE * 1.2);
+                  short[] s = new short[n];
+                  for (int i = 0; i < n; i++) {
+                      s[i] = (short) (Math.sin(2 * Math.PI * 1000.0 * i / RATE) * 0.6 * 32767 * fade(i, n));
+                  }
+                  return s;
+              }
+
+              private static short[] siren() {
+                  int n = (int) (RATE * 2.5);
+                  short[] s = new short[n];
+                  double ph = 0;
+                  for (int i = 0; i < n; i++) {
+                      double t = i / (double) RATE;
+                      ph += 2 * Math.PI * (800 + 400 * Math.sin(2 * Math.PI * 1.2 * t)) / RATE;
+                      s[i] = (short) (Math.sin(ph) * 0.5 * 32767 * fade(i, n));
+                  }
+                  return s;
+              }
+
+              private static short[] claps() {
+                  int n = (int) (RATE * 1.4);
+                  short[] s = new short[n];
+                  Random r = new Random(7);
+                  double[] starts = {0, 0.22, 0.40, 0.52, 0.70, 0.80};
+                  int len = (int) (RATE * 0.18);
+                  for (double t0 : starts) {
+                      int a = (int) (t0 * RATE);
+                      for (int i = 0; i < len && a + i < n; i++) {
+                          double e = Math.exp(-i / (RATE * 0.03));
+                          double v = s[a + i] + (r.nextDouble() * 2 - 1) * 0.7 * 32767 * e;
+                          s[a + i] = (short) Math.max(-32767, Math.min(32767, v));
+                      }
+                  }
+                  return s;
+              }
+          }
+          PMEOF
+          cat > app/src/main/java/com/panelmic/app/MainActivity.java << 'PMEOF'
+          package com.panelmic.app;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.ClipData;
+          import android.content.ClipboardManager;
+          import android.content.ComponentName;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.ServiceConnection;
+          import android.content.pm.PackageManager;
+          import android.graphics.Insets;
+          import android.graphics.Typeface;
+          import android.media.AudioAttributes;
+          import android.media.AudioFormat;
+          import android.media.AudioRecord;
+          import android.media.AudioTrack;
+          import android.media.MediaRecorder;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.IBinder;
+          import android.os.Looper;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.view.WindowInsets;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          import java.text.SimpleDateFormat;
+          import java.util.Date;
+          import java.util.Locale;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+
+          import rikka.shizuku.Shizuku;
+
+          public class MainActivity extends Activity {
+              static final int REQ_SHIZUKU = 100;
+              static final int REQ_MIC = 101;
+
+              interface Call {
+                  String run(IPriv p) throws Exception;
+              }
+
+              private TextView statusTv;
+              private TextView engineTv;
+              private TextView logTv;
+              private ScrollView logScroll;
+              private Button loopBtn;
+              private volatile IPriv priv;
+              private volatile boolean binding;
+              private boolean looping;
+              private int lastSound = 1;
+              private final Handler ui = new Handler(Looper.getMainLooper());
+              private final ExecutorService bg = Executors.newSingleThreadExecutor();
+              private final StringBuilder logBuf = new StringBuilder();
+              private final SimpleDateFormat clock = new SimpleDateFormat("HH:mm:ss", Locale.US);
+
+              private final Shizuku.UserServiceArgs args =
+                      new Shizuku.UserServiceArgs(new ComponentName(BuildConfig.APPLICATION_ID, PrivService.class.getName()))
+                              .daemon(true)
+                              .processNameSuffix("priv")
+                              .debuggable(false)
+                              .version(BuildConfig.VERSION_CODE);
+
+              private final ServiceConnection conn = new ServiceConnection() {
+                  @Override
+                  public void onServiceConnected(ComponentName name, IBinder binder) {
+                      binding = false;
+                      if (binder != null && binder.pingBinder()) {
+                          priv = IPriv.Stub.asInterface(binder);
+                          log("Servicio privilegiado conectado");
+                      } else {
+                          log("El servicio devolvió un binder inválido");
+                      }
+                      refresh();
+                  }
+
+                  @Override
+                  public void onServiceDisconnected(ComponentName name) {
+                      binding = false;
+                      priv = null;
+                      log("Servicio privilegiado desconectado");
+                      refresh();
+                  }
+              };
+
+              private final Shizuku.OnBinderReceivedListener binderListener = new Shizuku.OnBinderReceivedListener() {
+                  @Override
+                  public void onBinderReceived() {
+                      log("Shizuku conectado");
+                      connect(false);
+                      refresh();
+                  }
+              };
+
+              private final Shizuku.OnBinderDeadListener deadListener = new Shizuku.OnBinderDeadListener() {
+                  @Override
+                  public void onBinderDead() {
+                      priv = null;
+                      binding = false;
+                      log("Shizuku se detuvo");
+                      refresh();
+                  }
+              };
+
+              private final Shizuku.OnRequestPermissionResultListener permListener =
+                      new Shizuku.OnRequestPermissionResultListener() {
+                          @Override
+                          public void onRequestPermissionResult(int requestCode, int grantResult) {
+                              log("Permiso Shizuku: " + (grantResult == PackageManager.PERMISSION_GRANTED ? "concedido" : "denegado"));
+                              connect(false);
+                              refresh();
+                          }
+                      };
+
+              private final Runnable poll = new Runnable() {
+                  @Override
+                  public void run() {
+                      refresh();
+                      final IPriv p = priv;
+                      if (p != null) {
+                          bg.execute(new Runnable() {
+                              @Override
+                              public void run() {
+                                  try {
+                                      final String s = p.status();
+                                      ui.post(new Runnable() {
+                                          @Override
+                                          public void run() {
+                                              engineTv.setText(s);
+                                          }
+                                      });
+                                  } catch (Throwable ignored) {
+                                  }
+                              }
+                          });
+                      }
+                      ui.postDelayed(this, 1500);
+                  }
+              };
+
+              // ------------------------------------------------------------------ ciclo de vida / UI
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  final int pad = dp(10);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setBackgroundColor(0xFF10151B);
+                  root.setPadding(pad, pad, pad, pad);
+                  root.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+                      @Override
+                      public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+                          Insets i = insets.getInsets(WindowInsets.Type.systemBars());
+                          v.setPadding(pad + i.left, pad + i.top, pad + i.right, pad + i.bottom);
+                          return WindowInsets.CONSUMED;
+                      }
+                  });
+
+                  root.addView(text("PanelMic - prototipo " + BuildConfig.VERSION_NAME, 18, true));
+                  statusTv = text("", 12, false);
+                  root.addView(statusTv);
+                  engineTv = text("motor: -", 12, false);
+                  engineTv.setTypeface(Typeface.MONOSPACE);
+                  root.addView(engineTv);
+
+                  LinearLayout r1 = row(root);
+                  button(r1, "1 - Abrir Shizuku", new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          openShizuku();
+                      }
+                  });
+                  button(r1, "2 - Permiso + conectar", new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          binding = false;
+                          connect(true);
+                      }
+                  });
+
+                  LinearLayout r2 = row(root);
+                  button(r2, "3 - Motor + mi voz", new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          callPriv("start (con voz)", new Call() {
+                              @Override
+                              public String run(IPriv p) throws Exception {
+                                  return p.start(true);
+                              }
+                          });
+                      }
+                  });
+                  button(r2, "Motor solo sonido", new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          callPriv("start (solo sonido)", new Call() {
+                              @Override
+                              public String run(IPriv p) throws Exception {
+                                  return p.start(false);
+                              }
+                          });
+                      }
+                  });
+
+                  LinearLayout r3 = row(root);
+                  button(r3, "Bip", new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          sound(1);
+                      }
+                  });
+                  button(r3, "Sirena", new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          sound(2);
+                      }
+                  });
+                  button(r3, "Aplauso", new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          sound(3);
+                      }
+                  });
+
+                  LinearLayout r4 = row(root);
+                  loopBtn = button(r4, "Bucle 3 s: OFF", new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          toggleLoop();
+                      }
+                  });
+                  button(r4, "Autoprueba 3 s", new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          selfTest();
+                      }
+                  });
+
+                  LinearLayout r5 = row(root);
+                  button(r5, "Detener motor", new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          callPriv("stop", new Call() {
+                              @Override
+                              public String run(IPriv p) throws Exception {
+                                  return p.stop();
+                              }
+                          });
+                      }
+                  });
+                  button(r5, "Copiar log", new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          copyLog();
+                      }
+                  });
+
+                  logTv = text("", 11, false);
+                  logTv.setTypeface(Typeface.MONOSPACE);
+                  logTv.setTextIsSelectable(true);
+                  logScroll = new ScrollView(this);
+                  logScroll.setBackgroundColor(0xFF0A0D11);
+                  logScroll.addView(logTv);
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+                  lp.topMargin = dp(8);
+                  root.addView(logScroll, lp);
+                  setContentView(root);
+
+                  log("Versión " + BuildConfig.VERSION_NAME + ". Orden: 1 abrir Shizuku (iniciarlo) > 2 permiso > 3 motor > autoprueba.");
+              }
+
+              @Override
+              protected void onStart() {
+                  super.onStart();
+                  Shizuku.addBinderReceivedListenerSticky(binderListener);
+                  Shizuku.addBinderDeadListener(deadListener);
+                  Shizuku.addRequestPermissionResultListener(permListener);
+                  ui.post(poll);
+              }
+
+              @Override
+              protected void onStop() {
+                  super.onStop();
+                  Shizuku.removeBinderReceivedListener(binderListener);
+                  Shizuku.removeBinderDeadListener(deadListener);
+                  Shizuku.removeRequestPermissionResultListener(permListener);
+                  ui.removeCallbacks(poll);
+              }
+
+              @Override
+              protected void onDestroy() {
+                  super.onDestroy();
+                  try {
+                      Shizuku.unbindUserService(args, conn, false);
+                  } catch (Throwable ignored) {
+                  }
+                  bg.shutdown();
+              }
+
+              @Override
+              public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+                  super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+                  if (requestCode == REQ_MIC) {
+                      boolean ok = grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+                      log("Permiso de micrófono: " + (ok ? "concedido" : "denegado"));
+                  }
+              }
+
+              // ------------------------------------------------------------------ acciones
+
+              private void openShizuku() {
+                  Intent i = getPackageManager().getLaunchIntentForPackage("moe.shizuku.privileged.api");
+                  if (i == null) {
+                      toast("No encuentro Shizuku. Instala el fork con soporte Android 17.");
+                      log("Shizuku no encontrado (paquete moe.shizuku.privileged.api)");
+                      return;
+                  }
+                  startActivity(i);
+              }
+
+              private void connect(boolean askPermission) {
+                  try {
+                      if (!Shizuku.pingBinder()) {
+                          log("Shizuku no está activo: ábrelo y pulsa Iniciar.");
+                          return;
+                      }
+                      if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+                          if (askPermission) {
+                              Shizuku.requestPermission(REQ_SHIZUKU);
+                              log("Pidiendo permiso a Shizuku...");
+                          }
+                          return;
+                      }
+                      if (priv != null || binding) return;
+                      binding = true;
+                      Shizuku.bindUserService(args, conn);
+                      log("Conectando servicio privilegiado...");
+                  } catch (Throwable t) {
+                      binding = false;
+                      log("FALLO connect: " + t);
+                  }
+              }
+
+              private void sound(final int id) {
+                  lastSound = id;
+                  callPriv("play " + id, new Call() {
+                      @Override
+                      public String run(IPriv p) throws Exception {
+                          p.play(id);
+                          return null;
+                      }
+                  });
+              }
+
+              private void toggleLoop() {
+                  looping = !looping;
+                  loopBtn.setText("Bucle 3 s: " + (looping ? "ON" : "OFF"));
+                  final int id = looping ? lastSound : 0;
+                  final int ms = looping ? 3000 : 0;
+                  callPriv("loop", new Call() {
+                      @Override
+                      public String run(IPriv p) throws Exception {
+                          return p.loop(id, ms);
+                      }
+                  });
+              }
+
+              private void callPriv(final String label, final Call c) {
+                  final IPriv p = priv;
+                  if (p == null) {
+                      log("X " + label + ": servicio sin conectar (pulsa 2 y espera)");
+                      return;
+                  }
+                  bg.execute(new Runnable() {
+                      @Override
+                      public void run() {
+                          try {
+                              String r = c.run(p);
+                              log(label + (r != null && r.length() > 0 ? ":\n" + r : ": ok"));
+                          } catch (Throwable t) {
+                              log("FALLO " + label + ": " + t);
+                          }
+                      }
+                  });
+              }
+
+              private void copyLog() {
+                  ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                  cm.setPrimaryClip(ClipData.newPlainText("log", logBuf.toString()));
+                  toast("Log copiado");
+              }
+
+              private void refresh() {
+                  boolean alive = false;
+                  int perm = PackageManager.PERMISSION_DENIED;
+                  int uid = -1;
+                  try {
+                      alive = Shizuku.pingBinder();
+                      if (alive) {
+                          perm = Shizuku.checkSelfPermission();
+                          uid = Shizuku.getUid();
+                      }
+                  } catch (Throwable ignored) {
+                  }
+                  final StringBuilder s = new StringBuilder();
+                  s.append("Shizuku: ").append(alive ? "activo (uid " + uid + ")" : "NO disponible - ábrelo e inícialo");
+                  s.append("\nPermiso: ").append(perm == PackageManager.PERMISSION_GRANTED ? "concedido" : "pendiente");
+                  s.append("   Servicio: ").append(priv != null ? "conectado" : "sin conectar");
+                  ui.post(new Runnable() {
+                      @Override
+                      public void run() {
+                          statusTv.setText(s);
+                      }
+                  });
+                  if (alive && perm == PackageManager.PERMISSION_GRANTED && priv == null && !binding) {
+                      connect(false);
+                  }
+              }
+
+              // ------------------------------------------------------------------ autoprueba
+
+              private void selfTest() {
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_MIC);
+                      log("Concede el micrófono y pulsa Autoprueba otra vez");
+                      return;
+                  }
+                  final IPriv p = priv;
+                  if (p == null) {
+                      log("X Autoprueba: servicio sin conectar");
+                      return;
+                  }
+                  new Thread(new Runnable() {
+                      @Override
+                      public void run() {
+                          runSelfTest(p);
+                      }
+                  }, "selftest").start();
+              }
+
+              private void runSelfTest(IPriv p) {
+                  AudioRecord ar = null;
+                  try {
+                      final int rate = 44100;
+                      final int total = rate * 3;
+                      int min = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+                      ar = new AudioRecord(MediaRecorder.AudioSource.MIC, rate, AudioFormat.CHANNEL_IN_MONO,
+                              AudioFormat.ENCODING_PCM_16BIT, Math.max(min * 2, 16384));
+                      if (ar.getState() != AudioRecord.STATE_INITIALIZED) {
+                          log("X AudioRecord no se inicializó");
+                          return;
+                      }
+                      short[] d = new short[total];
+                      log("Autoprueba: grabando 3 s del micro (fuente MIC). Puedes hablar.");
+                      ar.startRecording();
+                      int pos = 0;
+                      boolean fired = false;
+                      while (pos < total) {
+                          int r = ar.read(d, pos, Math.min(2048, total - pos));
+                          if (r <= 0) break;
+                          pos += r;
+                          if (!fired && pos >= (int) (rate * 0.4)) {
+                              fired = true;
+                              try {
+                                  p.play(1);
+                              } catch (Throwable t) {
+                                  log("FALLO play: " + t);
+                              }
+                          }
+                      }
+                      ar.stop();
+                      if (pos < (int) (rate * 1.5)) {
+                          log("X Autoprueba: grabación demasiado corta (" + pos + " muestras)");
+                          return;
+                      }
+                      double all = rms(d, 0, pos);
+                      double before = amp(d, 0, (int) (rate * 0.3), 1000.0, rate);
+                      double during = amp(d, (int) (rate * 0.7), (int) (rate * 0.6), 1000.0, rate);
+                      boolean ok = during > 1000 && during > before * 5 + 200;
+                      log(String.format(Locale.US, "Autoprueba: RMS=%.0f  bip1kHz antes=%.0f durante=%.0f  =>  %s",
+                              all, before, during, ok ? "FUNCIONA: el bip llegó al micro" : "NO se detectó el bip"));
+                      log("Reproduciendo lo grabado...");
+                      AudioTrack at = new AudioTrack.Builder()
+                              .setAudioAttributes(new AudioAttributes.Builder()
+                                      .setUsage(AudioAttributes.USAGE_MEDIA)
+                                      .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                                      .build())
+                              .setAudioFormat(new AudioFormat.Builder()
+                                      .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                      .setSampleRate(rate)
+                                      .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                                      .build())
+                              .setBufferSizeInBytes(16384)
+                              .setTransferMode(AudioTrack.MODE_STREAM)
+                              .build();
+                      at.play();
+                      at.write(d, 0, pos);
+                      Thread.sleep(500);
+                      at.stop();
+                      at.release();
+                  } catch (Throwable t) {
+                      log("FALLO autoprueba: " + t);
+                  } finally {
+                      if (ar != null) {
+                          try {
+                              ar.release();
+                          } catch (Throwable ignored) {
+                          }
+                      }
+                  }
+              }
+
+              static double rms(short[] x, int s, int n) {
+                  double a = 0;
+                  for (int i = 0; i < n; i++) a += (double) x[s + i] * x[s + i];
+                  return Math.sqrt(a / Math.max(1, n));
+              }
+
+              static double amp(short[] x, int s, int n, double f, int rate) {
+                  double w = 2 * Math.PI * f / rate;
+                  double c = Math.cos(w);
+                  double k = 2 * c;
+                  double s1 = 0;
+                  double s2 = 0;
+                  for (int i = 0; i < n; i++) {
+                      double s0 = x[s + i] + k * s1 - s2;
+                      s2 = s1;
+                      s1 = s0;
+                  }
+                  double re = s1 - s2 * c;
+                  double im = s2 * Math.sin(w);
+                  return 2 * Math.sqrt(re * re + im * im) / Math.max(1, n);
+              }
+
+              // ------------------------------------------------------------------ utilidades UI
+
+              private void log(final String m) {
+                  final String line = clock.format(new Date()) + " " + m;
+                  ui.post(new Runnable() {
+                      @Override
+                      public void run() {
+                          logBuf.append(line).append('\n');
+                          if (logBuf.length() > 24000) logBuf.delete(0, logBuf.length() - 16000);
+                          logTv.setText(logBuf.toString());
+                          logScroll.post(new Runnable() {
+                              @Override
+                              public void run() {
+                                  logScroll.fullScroll(View.FOCUS_DOWN);
+                              }
+                          });
+                      }
+                  });
+              }
+
+              private void toast(final String m) {
+                  runOnUiThread(new Runnable() {
+                      @Override
+                      public void run() {
+                          Toast.makeText(MainActivity.this, m, Toast.LENGTH_LONG).show();
+                      }
+                  });
+              }
+
+              private Button button(LinearLayout row, String label, View.OnClickListener l) {
+                  Button b = new Button(this);
+                  b.setText(label);
+                  b.setAllCaps(false);
+                  b.setTextSize(13);
+                  b.setOnClickListener(l);
+                  row.addView(b, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                  return b;
+              }
+
+              private LinearLayout row(LinearLayout root) {
+                  LinearLayout r = new LinearLayout(this);
+                  r.setOrientation(LinearLayout.HORIZONTAL);
+                  root.addView(r, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT));
+                  return r;
+              }
+
+              private TextView text(String s, float sp, boolean bold) {
+                  TextView t = new TextView(this);
+                  t.setText(s);
+                  t.setTextSize(sp);
+                  t.setTextColor(0xFFE6EDF3);
+                  if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
+                  t.setPadding(0, dp(2), 0, dp(2));
+                  return t;
+              }
+
+              private int dp(int v) {
+                  return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
+              }
+          }
+          PMEOF
+
+      - name: Clave de firma fija
+        run: |
+          echo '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' | base64 -d > ks.p12
+
+      - name: Compilar APK
+        env:
+          KS_FILE: ${{ github.workspace }}/ks.p12
+          KS_PASS: pmk3y_2026x
+          KS_ALIAS: panelmic
+          JAVA_TOOL_OPTIONS: -Dfile.encoding=UTF-8
+        run: gradle assembleRelease -PvCode=${{ github.run_number }} --no-daemon --stacktrace
+
+      - name: Preparar APK
+        run: cp app/build/outputs/apk/release/app-release.apk PanelMic-${{ github.run_number }}.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PanelMic-${{ github.run_number }}
+          path: PanelMic-${{ github.run_number }}.apk
+          retention-days: 14
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: panelmic-${{ github.run_number }}
+          name: PanelMic prototipo ${{ github.run_number }}
+          files: PanelMic-${{ github.run_number }}.apk
