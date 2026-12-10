@@ -65,7 +65,7 @@ jobs:
               id 'com.android.application'
           }
 
-          def vc = (project.findProperty('vCode') ?: '1').toString()
+          def vc = (project.findProperty('vCode') ?: '4').toString()
 
           android {
               namespace 'com.panelmic.app'
@@ -124,6 +124,9 @@ jobs:
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
               <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
               <queries>
                   <package android:name="moe.shizuku.privileged.api" />
@@ -141,6 +144,11 @@ jobs:
                       android:exported="true"
                       android:multiprocess="false"
                       android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+
+                  <service
+                      android:name=".PlaybackCaptureService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection" />
 
                   <activity
                       android:name=".MainActivity"
@@ -825,6 +833,205 @@ jobs:
               }
           }
           PMEOF
+          cat > app/src/main/java/com/panelmic/app/PlaybackCaptureService.java << 'PMEOF'
+          package com.panelmic.app;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.Service;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.media.AudioAttributes;
+          import android.media.AudioFormat;
+          import android.media.AudioPlaybackCaptureConfiguration;
+          import android.media.AudioRecord;
+          import android.media.projection.MediaProjection;
+          import android.media.projection.MediaProjectionManager;
+          import android.os.Build;
+          import android.os.IBinder;
+          import android.os.Process;
+
+          /** Motor 1: captura SOLO reproducción de otras apps permitida por Android. */
+          public class PlaybackCaptureService extends Service {
+              public static final String ACTION_START = "com.panelmic.START_CAPTURE";
+              public static final String ACTION_STOP = "com.panelmic.STOP_CAPTURE";
+              public static final String EXTRA_RESULT = "resultCode";
+              public static final String EXTRA_DATA = "resultData";
+              private static volatile String status = "Captura detenida";
+              private static volatile boolean active = false;
+              private MediaProjection projection;
+              private AudioRecord recorder;
+              private Thread worker;
+              private volatile boolean running;
+
+              public static String getStatus() { return status; }
+              public static boolean isActive() { return active; }
+
+              @Override public int onStartCommand(Intent intent, int flags, int startId) {
+                  if (intent == null || ACTION_STOP.equals(intent.getAction())) {
+                      stopCapture(); stopSelf(); return START_NOT_STICKY;
+                  }
+                  if (!ACTION_START.equals(intent.getAction())) return START_NOT_STICKY;
+                  if (active) return START_NOT_STICKY;
+                  try {
+                      createChannel();
+                      Notification n = buildNotification();
+                      if (Build.VERSION.SDK_INT >= 29) {
+                          startForeground(41, n, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
+                      } else {
+                          startForeground(41, n);
+                      }
+                      int result = intent.getIntExtra(EXTRA_RESULT, 0);
+                      Intent data = intent.getParcelableExtra(EXTRA_DATA);
+                      if (data == null) throw new IllegalStateException("Falta autorización MediaProjection");
+                      MediaProjectionManager mgr = (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
+                      projection = mgr.getMediaProjection(result, data);
+                      if (projection == null) throw new IllegalStateException("MediaProjection devolvió null");
+                      projection.registerCallback(new MediaProjection.Callback() {
+                          @Override public void onStop() { stopCapture(); stopSelf(); }
+                      }, new android.os.Handler(getMainLooper()));
+
+                      AudioPlaybackCaptureConfiguration config = new AudioPlaybackCaptureConfiguration.Builder(projection)
+                              .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                              .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                              .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                              .build();
+                      int rate = 48000;
+                      AudioFormat format = new AudioFormat.Builder()
+                              .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                              .setSampleRate(rate)
+                              .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
+                              .build();
+                      int min = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT);
+                      recorder = new AudioRecord.Builder()
+                              .setAudioFormat(format)
+                              .setBufferSizeInBytes(Math.max(min * 2, 32768))
+                              .setAudioPlaybackCaptureConfig(config)
+                              .build();
+                      if (recorder.getState() != AudioRecord.STATE_INITIALIZED) throw new IllegalStateException("AudioRecord no se inicializó");
+                      recorder.startRecording();
+                      running = true; active = true; status = "Capturando reproducción permitida; esperando audio…";
+                      worker = new Thread(new Runnable() { public void run() { captureLoop(); } }, "pm-playback-capture");
+                      worker.start();
+                  } catch (Throwable t) {
+                      status = "FALLO captura: " + t.getClass().getSimpleName() + ": " + t.getMessage();
+                      stopCapture(); stopSelf();
+                  }
+                  return START_NOT_STICKY;
+              }
+
+              private void captureLoop() {
+                  Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO);
+                  short[] buf = new short[2048];
+                  long blocks = 0;
+                  try {
+                      while (running && recorder != null) {
+                          int n = recorder.read(buf, 0, buf.length);
+                          if (n > 0) {
+                              double sum = 0;
+                              for (int i = 0; i < n; i++) sum += (double) buf[i] * buf[i];
+                              double rms = Math.sqrt(sum / n);
+                              blocks++;
+                              status = String.format(java.util.Locale.US, "Captura activa · RMS %.1f · bloques %d", rms, blocks);
+                          } else if (n < 0) {
+                              status = "AudioRecord.read error=" + n;
+                              break;
+                          }
+                      }
+                  } catch (Throwable t) { status = "FALLO lectura: " + t; }
+              }
+
+              private synchronized void stopCapture() {
+                  running = false; active = false;
+                  AudioRecord oldRecorder = recorder;
+                  recorder = null;
+                  MediaProjection oldProjection = projection;
+                  projection = null;
+                  try { if (oldRecorder != null) oldRecorder.stop(); } catch (Throwable ignored) {}
+                  try { if (oldRecorder != null) oldRecorder.release(); } catch (Throwable ignored) {}
+                  try { if (oldProjection != null) oldProjection.stop(); } catch (Throwable ignored) {}
+                  status = "Captura detenida";
+                  try { stopForeground(STOP_FOREGROUND_REMOVE); } catch (Throwable ignored) {}
+              }
+
+              private void createChannel() {
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      NotificationChannel c = new NotificationChannel("panelmic_capture", "PanelMic captura", NotificationManager.IMPORTANCE_LOW);
+                      ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).createNotificationChannel(c);
+                  }
+              }
+              private Notification buildNotification() {
+                  Notification.Builder b = Build.VERSION.SDK_INT >= 26
+                          ? new Notification.Builder(this, "panelmic_capture") : new Notification.Builder(this);
+                  return b.setContentTitle("PanelMic · Motor 1")
+                          .setContentText("Capturando audio de reproducción permitido")
+                          .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                          .setOngoing(true).build();
+              }
+              @Override public void onDestroy() { stopCapture(); super.onDestroy(); }
+              @Override public IBinder onBind(Intent intent) { return null; }
+          }
+          PMEOF
+          cat > app/src/main/java/com/panelmic/app/LocalSoundboard.java << 'PMEOF'
+          package com.panelmic.app;
+
+          import android.content.Context;
+          import android.media.AudioAttributes;
+          import android.media.AudioFormat;
+          import android.media.AudioTrack;
+          import android.os.Process;
+
+          /** Motor 2: efectos locales reproducidos por el altavoz/salida seleccionada del teléfono. */
+          public final class LocalSoundboard {
+              private static final int RATE = 48000;
+              private LocalSoundboard() {}
+              public static void play(Context context, final int id) {
+                  Thread t = new Thread(new Runnable() { public void run() { render(id); } }, "pm-local-soundboard");
+                  t.start();
+              }
+              private static void render(int id) {
+                  Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO);
+                  int frames = RATE * (id == 3 ? 2 : 1);
+                  short[] pcm = new short[frames];
+                  java.util.Random random = new java.util.Random(73 + id);
+                  for (int i = 0; i < frames; i++) {
+                      double sec = i / (double) RATE;
+                      double v;
+                      if (id == 1) v = Math.sin(2 * Math.PI * 1000 * sec) * 0.55;
+                      else if (id == 2) {
+                          double f = 480 + 420 * Math.sin(2 * Math.PI * 2.2 * sec);
+                          v = Math.sin(2 * Math.PI * f * sec) * 0.48;
+                      } else {
+                          double envelope = (i % (RATE / 3)) < RATE / 12 ? 0.75 : 0.0;
+                          v = (random.nextDouble() * 2 - 1) * envelope;
+                      }
+                      double fade = Math.min(1.0, Math.min(sec * 20.0, (frames - i) / (double) RATE * 20.0));
+                      pcm[i] = (short) (v * fade * 28000);
+                  }
+                  AudioTrack track = null;
+                  try {
+                      int min = AudioTrack.getMinBufferSize(RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
+                      track = new AudioTrack.Builder()
+                              .setAudioAttributes(new AudioAttributes.Builder()
+                                      .setUsage(AudioAttributes.USAGE_MEDIA)
+                                      .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build())
+                              .setAudioFormat(new AudioFormat.Builder().setSampleRate(RATE)
+                                      .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                                      .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
+                              .setBufferSizeInBytes(Math.max(min, 8192))
+                              .setTransferMode(AudioTrack.MODE_STATIC).build();
+                      if (track.getState() != AudioTrack.STATE_INITIALIZED) throw new IllegalStateException("AudioTrack no inicializado");
+                      track.write(pcm, 0, pcm.length);
+                      track.play();
+                      Thread.sleep(id == 3 ? 2200 : 1200);
+                  } catch (Throwable ignored) {
+                  } finally {
+                      if (track != null) { try { track.stop(); } catch (Throwable ignored) {} track.release(); }
+                  }
+              }
+          }
+          PMEOF
           cat > app/src/main/java/com/panelmic/app/MainActivity.java << 'PMEOF'
           package com.panelmic.app;
 
@@ -844,6 +1051,7 @@ jobs:
           import android.media.AudioRecord;
           import android.media.AudioTrack;
           import android.media.MediaRecorder;
+          import android.media.projection.MediaProjectionManager;
           import android.os.Bundle;
           import android.os.Handler;
           import android.os.IBinder;
@@ -868,6 +1076,11 @@ jobs:
           public class MainActivity extends Activity {
               static final int REQ_SHIZUKU = 100;
               static final int REQ_MIC = 101;
+              static final int REQ_CAPTURE = 102;
+              private MediaProjectionManager projectionManager;
+              private TextView captureStatusTv;
+              private LinearLayout motor1Panel;
+              private LinearLayout motor2Panel;
 
               interface Call {
                   String run(IPriv p) throws Exception;
@@ -949,6 +1162,7 @@ jobs:
                   @Override
                   public void run() {
                       refresh();
+                      if (captureStatusTv != null) captureStatusTv.setText(PlaybackCaptureService.getStatus());
                       final IPriv p = priv;
                       if (p != null) {
                           bg.execute(new Runnable() {
@@ -992,102 +1206,51 @@ jobs:
 
                   root.addView(text("PanelMic - prototipo " + BuildConfig.VERSION_NAME, 18, true));
                   statusTv = text("", 12, false);
-                  root.addView(statusTv);
-                  engineTv = text("motor: -", 12, false);
-                  engineTv.setTypeface(Typeface.MONOSPACE);
-                  root.addView(engineTv);
+                  statusTv.setVisibility(View.GONE);
+                  engineTv = text("Motor P4", 12, false);
+                  engineTv.setVisibility(View.GONE);
 
-                  LinearLayout r1 = row(root);
-                  button(r1, "1 - Abrir Shizuku", new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          openShizuku();
-                      }
+                  LinearLayout selector = row(root);
+                  button(selector, "MOTOR 1 · CAPTURA", new View.OnClickListener() {
+                      @Override public void onClick(View v) { showMotor(1); }
                   });
-                  button(r1, "2 - Permiso + conectar", new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          binding = false;
-                          connect(true);
-                      }
+                  button(selector, "MOTOR 2 · SOUNDBOARD", new View.OnClickListener() {
+                      @Override public void onClick(View v) { showMotor(2); }
                   });
 
-                  LinearLayout r2 = row(root);
-                  button(r2, "3 - Motor + mi voz", new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          callPriv("start (con voz)", new Call() {
-                              @Override
-                              public String run(IPriv p) throws Exception {
-                                  return p.start(true);
-                              }
-                          });
-                      }
+                  motor1Panel = new LinearLayout(this);
+                  motor1Panel.setOrientation(LinearLayout.VERTICAL);
+                  motor1Panel.setPadding(0, dp(8), 0, dp(8));
+                  motor1Panel.addView(text("MOTOR 1 · CAPTURA DE REPRODUCCIÓN", 14, true));
+                  captureStatusTv = text("Captura: detenida", 12, false);
+                  captureStatusTv.setTypeface(Typeface.MONOSPACE);
+                  motor1Panel.addView(captureStatusTv);
+                  LinearLayout capRow = row(motor1Panel);
+                  button(capRow, "Autorizar y capturar", new View.OnClickListener() {
+                      @Override public void onClick(View v) { requestPlaybackCapture(); }
                   });
-                  button(r2, "Motor solo sonido", new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          callPriv("start (solo sonido)", new Call() {
-                              @Override
-                              public String run(IPriv p) throws Exception {
-                                  return p.start(false);
-                              }
-                          });
-                      }
+                  button(capRow, "Detener captura", new View.OnClickListener() {
+                      @Override public void onClick(View v) { stopPlaybackCapture(); }
                   });
+                  root.addView(motor1Panel);
 
-                  LinearLayout r3 = row(root);
-                  button(r3, "Bip", new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          sound(1);
-                      }
+                  motor2Panel = new LinearLayout(this);
+                  motor2Panel.setOrientation(LinearLayout.VERTICAL);
+                  motor2Panel.setPadding(0, dp(8), 0, dp(8));
+                  motor2Panel.addView(text("MOTOR 2 · SOUNDBOARD LOCAL", 14, true));
+                  motor2Panel.addView(text("Los efectos se reproducen por la salida de audio del teléfono; todavía no se inyectan al micrófono.", 12, false));
+                  LinearLayout sbRow = row(motor2Panel);
+                  button(sbRow, "Bip", new View.OnClickListener() {
+                      @Override public void onClick(View v) { LocalSoundboard.play(MainActivity.this, 1); log("Motor 2: bip local; no equivale a entrada de micrófono."); }
                   });
-                  button(r3, "Sirena", new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          sound(2);
-                      }
+                  button(sbRow, "Sirena", new View.OnClickListener() {
+                      @Override public void onClick(View v) { LocalSoundboard.play(MainActivity.this, 2); log("Motor 2: sirena local; no equivale a entrada de micrófono."); }
                   });
-                  button(r3, "Aplauso", new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          sound(3);
-                      }
+                  button(sbRow, "Aplauso", new View.OnClickListener() {
+                      @Override public void onClick(View v) { LocalSoundboard.play(MainActivity.this, 3); log("Motor 2: aplauso local; no equivale a entrada de micrófono."); }
                   });
-
-                  LinearLayout r4 = row(root);
-                  loopBtn = button(r4, "Bucle 3 s: OFF", new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          toggleLoop();
-                      }
-                  });
-                  button(r4, "Autoprueba 3 s", new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          selfTest();
-                      }
-                  });
-
-                  LinearLayout r5 = row(root);
-                  button(r5, "Detener motor", new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          callPriv("stop", new Call() {
-                              @Override
-                              public String run(IPriv p) throws Exception {
-                                  return p.stop();
-                              }
-                          });
-                      }
-                  });
-                  button(r5, "Copiar log", new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          copyLog();
-                      }
-                  });
+                  root.addView(motor2Panel);
+                  showMotor(1);
 
                   logTv = text("", 11, false);
                   logTv.setTypeface(Typeface.MONOSPACE);
@@ -1100,24 +1263,19 @@ jobs:
                   root.addView(logScroll, lp);
                   setContentView(root);
 
-                  log("Versión " + BuildConfig.VERSION_NAME + ". Orden: 1 abrir Shizuku (iniciarlo) > 2 permiso > 3 motor > autoprueba.");
+                  projectionManager = (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
+                  log("Versión " + BuildConfig.VERSION_NAME + ". P4 unificado: selector Motor 1 / Motor 2. Motor 1 captura reproducción permitida; Motor 2 reproduce efectos localmente. Ninguno se anuncia como micrófono virtual.");
               }
 
               @Override
               protected void onStart() {
                   super.onStart();
-                  Shizuku.addBinderReceivedListenerSticky(binderListener);
-                  Shizuku.addBinderDeadListener(deadListener);
-                  Shizuku.addRequestPermissionResultListener(permListener);
-                  ui.post(poll);
+                  // P4 no inicia Shizuku: los motores 1 y 2 usan APIs locales de Android.
               }
 
               @Override
               protected void onStop() {
                   super.onStop();
-                  Shizuku.removeBinderReceivedListener(binderListener);
-                  Shizuku.removeBinderDeadListener(deadListener);
-                  Shizuku.removeRequestPermissionResultListener(permListener);
                   ui.removeCallbacks(poll);
               }
 
@@ -1141,6 +1299,52 @@ jobs:
               }
 
               // ------------------------------------------------------------------ acciones
+
+              private void showMotor(int motor) {
+                  if (motor1Panel == null || motor2Panel == null) return;
+                  motor1Panel.setVisibility(motor == 1 ? View.VISIBLE : View.GONE);
+                  motor2Panel.setVisibility(motor == 2 ? View.VISIBLE : View.GONE);
+                  log("Motor seleccionado: " + motor);
+              }
+
+              @Override
+              protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+                  super.onActivityResult(requestCode, resultCode, data);
+                  if (requestCode == REQ_CAPTURE) {
+                      if (resultCode == RESULT_OK && data != null) {
+                          Intent service = new Intent(this, PlaybackCaptureService.class);
+                          service.setAction(PlaybackCaptureService.ACTION_START);
+                          service.putExtra(PlaybackCaptureService.EXTRA_RESULT, resultCode);
+                          service.putExtra(PlaybackCaptureService.EXTRA_DATA, data);
+                          try {
+                              if (android.os.Build.VERSION.SDK_INT >= 26) startForegroundService(service);
+                              else startService(service);
+                              log("Motor 1: autorización recibida; iniciando captura permitida.");
+                          } catch (Throwable t) { log("FALLO al iniciar captura: " + t); }
+                      } else log("Motor 1: autorización cancelada.");
+                  }
+              }
+
+              private void requestPlaybackCapture() {
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_MIC);
+                      log("Concede micrófono y vuelve a pulsar Autorizar y capturar.");
+                      return;
+                  }
+                  try {
+                      if (projectionManager == null) projectionManager = (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
+                      startActivityForResult(projectionManager.createScreenCaptureIntent(), REQ_CAPTURE);
+                  } catch (Throwable t) { log("FALLO solicitud MediaProjection: " + t); }
+              }
+
+              private void stopPlaybackCapture() {
+                  try {
+                      Intent i = new Intent(this, PlaybackCaptureService.class);
+                      i.setAction(PlaybackCaptureService.ACTION_STOP);
+                      startService(i);
+                      log("Motor 1: solicitando detener captura.");
+                  } catch (Throwable t) { log("FALLO al detener captura: " + t); }
+              }
 
               private void openShizuku() {
                   Intent i = getPackageManager().getLaunchIntentForPackage("moe.shizuku.privileged.api");
